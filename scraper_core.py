@@ -219,6 +219,20 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
 
+            # 攔截 GraphQL response 收集 post_id
+            graphql_post_ids = []
+            def _on_response(response):
+                try:
+                    if 'graphql' in response.url:
+                        body = response.text()
+                        for m in re.finditer(r'"post_id":"(\d+)"', body):
+                            pid = m.group(1)
+                            if pid not in graphql_post_ids:
+                                graphql_post_ids.append(pid)
+                except Exception:
+                    pass
+            page.on("response", _on_response)
+
             log(f"前往：{group_url}", on_log)
             page.goto(group_url, wait_until="domcontentloaded", timeout=30000)
             human_sleep(3, 6)
@@ -276,6 +290,7 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                         if (content.length < 5) continue;
                         // 多種 URL 模式嘗試
                         let url = '';
+                        // 方法1: 直接搜尋已知 permalink 格式
                         const selectors = [
                             'a[href*="/posts/"]',
                             'a[href*="/permalink/"]',
@@ -286,12 +301,26 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                             const el = child.querySelector(sel);
                             if (el) { url = el.href.split('?')[0]; break; }
                         }
-                        // fallback: 時間戳記連結（通常指向單篇貼文）
+                        // 方法2: 掃描所有連結，找含有貼文特徵的 URL
                         if (!url) {
-                            const timeLinks = child.querySelectorAll('a[role="link"]');
-                            for (const tl of timeLinks) {
-                                const h = tl.href || '';
-                                if (h.includes('/groups/') && (h.includes('/posts/') || h.includes('/permalink/') || h.includes('pfbid'))) {
+                            const allLinks = child.querySelectorAll('a[href]');
+                            for (const link of allLinks) {
+                                const h = link.href || '';
+                                if (h.includes('/posts/') || h.includes('/permalink/') || h.includes('pfbid') || h.includes('story_fbid')) {
+                                    url = h.split('?')[0];
+                                    break;
+                                }
+                            }
+                        }
+                        // 方法3: 時間戳連結（「X 分鐘」「X 小時」等短文字的 <a>）
+                        if (!url) {
+                            const allLinks = child.querySelectorAll('a[role="link"], a[href*="facebook.com"]');
+                            for (const link of allLinks) {
+                                const h = link.href || '';
+                                const txt = link.innerText.trim();
+                                // 時間戳通常很短（如「31 分鐘」「2 小時」「昨天」）
+                                const isTimestamp = txt.length < 15 && (/\d/.test(txt) || ['昨天','剛才','剛剛'].some(k => txt.includes(k)));
+                                if (isTimestamp && h.includes('facebook.com') && h.includes('/groups/')) {
                                     url = h.split('?')[0];
                                     break;
                                 }
@@ -304,6 +333,31 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                             const pl = child.querySelector('a[href*="/user/"], a[href*="facebook.com/"][role="link"]');
                             if (pl && pl.innerText.trim().length < 40) { author = pl.innerText.trim(); }
                         }
+                        // 方法4: 從 HTML 或 data 屬性中提取 post ID
+                        if (!url) {
+                            const html = child.innerHTML;
+                            // 搜尋 permalink 格式的字串
+                            const patterns = [
+                                /\/groups\/[^/]+\/posts\/(\d+)/,
+                                /\/permalink\/(\d+)/,
+                                /story_fbid=(\d+)/,
+                                /"post_id":"(\d+)"/,
+                                /content_id:"(\d+)"/,
+                                /top_level_post_id[.:]["']?(\d+)/,
+                            ];
+                            for (const pat of patterns) {
+                                const m = html.match(pat);
+                                if (m) {
+                                    // 從 user profile URL 提取 group ID
+                                    const gidMatch = html.match(/\/groups\/(\d+)\//);
+                                    const gid = gidMatch ? gidMatch[1] : '';
+                                    if (gid) {
+                                        url = 'https://www.facebook.com/groups/' + gid + '/posts/' + m[1];
+                                    }
+                                    break;
+                                }
+                            }
+                        }
                         results.push({ author, content, url });
                     }
                     return results;
@@ -314,6 +368,12 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                     if pid in seen_ids:
                         continue
                     seen_ids.add(pid)
+                    # debug: 記錄找不到 URL 時的連結
+                    if not fp.get("url") and fp.get("debug_links"):
+                        log(f"  [DEBUG] 找不到 URL，該貼文所有連結：", on_log)
+                        for dl in fp["debug_links"][:10]:
+                            log(f"    href={dl['href']}  text={dl['text']}", on_log)
+                    fp.pop("debug_links", None)
                     posts.append(fp)
                     log(f"  [{len(posts)}] {fp['author'] or '未知'} | {fp['content'][:60]}", on_log)
                     if len(posts) >= max_posts:
@@ -323,9 +383,50 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                     break
                 human_sleep(2, 4)
 
+            # 用 GraphQL 攔截到的 post_id 補齊缺失 URL
+            missing_url_count = sum(1 for p in posts if not p["url"])
+            if missing_url_count > 0 and graphql_post_ids:
+                # 從 group_url 或已知連結提取 group ID
+                group_id = ""
+                gid_match = re.search(r'/groups/(\d+)', group_url)
+                if gid_match:
+                    group_id = gid_match.group(1)
+                else:
+                    # 從頁面 URL 提取
+                    gid_match = re.search(r'/groups/(\d+)', page.url)
+                    if gid_match:
+                        group_id = gid_match.group(1)
+                    else:
+                        # 從 GraphQL 攔截的數據中找 group_id
+                        group_id = page.evaluate("""() => {
+                            const link = document.querySelector('a[href*="/groups/"][href*="/user/"]');
+                            if (link) {
+                                const m = link.href.match(/\\/groups\\/(\\d+)\\//);
+                                if (m) return m[1];
+                            }
+                            return '';
+                        }""")
+
+                if group_id:
+                    log(f"從 GraphQL 取得 {len(graphql_post_ids)} 個 post_id，group_id={group_id}", on_log)
+                    # 按順序分配 post_id 給缺少 URL 的貼文
+                    pid_idx = 0
+                    for post in posts:
+                        if not post["url"] and pid_idx < len(graphql_post_ids):
+                            post["url"] = f"https://www.facebook.com/groups/{group_id}/posts/{graphql_post_ids[pid_idx]}"
+                            log(f"  補齊 URL: {post['url']}", on_log)
+                            pid_idx += 1
+                else:
+                    log(f"注意：有 {missing_url_count} 篇無法取得 URL（無法識別 group ID）", on_log)
+
+            still_missing = sum(1 for p in posts if not p["url"])
+            if still_missing > 0:
+                log(f"仍有 {still_missing} 篇無 URL，將跳過留言抓取", on_log)
+
             # === 逐篇抓留言 ===
             for i, post in enumerate(posts):
                 if not post["url"]:
+                    log(f"跳過留言 [{i+1}/{len(posts)}]（無 URL）", on_log)
                     post["comments"] = []
                     continue
                 log(f"抓留言 [{i+1}/{len(posts)}] {post['url']}", on_log)
