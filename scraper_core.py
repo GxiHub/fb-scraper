@@ -39,16 +39,57 @@ def extract_group_id(url_or_name):
     # 當作社團名稱搜尋 URL（直接用名稱當路徑）
     return f"https://www.facebook.com/groups/{url_or_name}"
 
-def get_comments_from_post_page(page):
+def click_see_more(page, on_log=None):
+    """點擊所有「查看更多 / 顯示更多 / See more」按鈕展開全文"""
+    try:
+        see_more_btns = page.evaluate("""() => {
+            const btns = [];
+            // 方法1: role="button" 內文字匹配
+            document.querySelectorAll('div[role="button"], span[role="button"]').forEach(el => {
+                const t = el.innerText.trim();
+                if (t === '查看更多' || t === '顯示更多' || t === 'See more' || t === '繼續閱讀') {
+                    btns.push(el);
+                }
+            });
+            // 方法2: 帶有 "see_more" class 的連結
+            document.querySelectorAll('a.see_more_link, [data-ad-rendering-role="see_more"]').forEach(el => {
+                btns.push(el);
+            });
+            return btns.length;
+        }""")
+        if see_more_btns > 0:
+            log(f"  找到 {see_more_btns} 個「查看更多」按鈕，展開中...", on_log)
+            page.evaluate("""() => {
+                document.querySelectorAll('div[role="button"], span[role="button"]').forEach(el => {
+                    const t = el.innerText.trim();
+                    if (t === '查看更多' || t === '顯示更多' || t === 'See more' || t === '繼續閱讀') {
+                        try { el.click(); } catch(e) {}
+                    }
+                });
+                document.querySelectorAll('a.see_more_link, [data-ad-rendering-role="see_more"]').forEach(el => {
+                    try { el.click(); } catch(e) {}
+                });
+            }""")
+            human_sleep(1.5, 2.5)
+    except Exception:
+        pass
+
+
+def get_comments_from_post_page(page, on_log=None):
     """進入單篇貼文頁面後，抓取留言"""
     human_sleep(2, 4)
+
+    # 先展開貼文全文
+    click_see_more(page, on_log)
+
+    # 展開更多留言
     for _ in range(3):
         btns = page.query_selector_all('div[role="button"]')
         clicked = False
         for btn in btns:
             try:
                 txt = btn.inner_text().strip()
-                if "更多留言" in txt or "查看更多留言" in txt or "則留言" in txt:
+                if "更多留言" in txt or "查看更多留言" in txt or "則留言" in txt or "查看" in txt and "留言" in txt:
                     btn.click()
                     human_sleep(1.5, 3)
                     clicked = True
@@ -57,6 +98,9 @@ def get_comments_from_post_page(page):
                 pass
         if not clicked:
             break
+
+    # 展開留言中的「查看更多」
+    click_see_more(page, on_log)
 
     comments = page.evaluate("""() => {
         const mainMsg = document.querySelector('[data-ad-rendering-role="story_message"]');
@@ -83,6 +127,58 @@ def get_comments_from_post_page(page):
         return results;
     }""")
     return comments
+
+def get_group_name(group_url, on_log=None):
+    """只取社團名稱，不抓貼文（輕量操作）"""
+    cookies_path = get_active_cookies_path()
+    if not cookies_path:
+        return {"group_name": "", "error": "找不到 cookies"}
+
+    log(f"查詢社團名稱：{group_url}", on_log)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage",
+                      "--disable-blink-features=AutomationControlled"],
+            )
+            ctx = browser.new_context(
+                storage_state=cookies_path,
+                user_agent=(
+                    "Mozilla/5.0 (X11; Linux aarch64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                ),
+                viewport={"width": 1280, "height": 900},
+            )
+            page = ctx.new_page()
+            page.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+            page.goto(group_url, wait_until="domcontentloaded", timeout=30000)
+            human_sleep(2, 4)
+
+            if "login" in page.url.lower():
+                browser.close()
+                return {"group_name": "", "error": "Cookies 已過期"}
+
+            body_text = page.inner_text("body")
+            if "目前無法查看此內容" in body_text or "This content isn't available" in body_text:
+                browser.close()
+                return {"group_name": "", "error": "無法查看此社團"}
+
+            group_name = page.evaluate("""() => {
+                const h1 = document.querySelector('h1');
+                if (h1) return h1.innerText.trim();
+                return document.title.replace(' | Facebook', '').trim();
+            }""")
+            browser.close()
+            log(f"社團名稱：{group_name}", on_log)
+            return {"group_name": group_name or "", "error": None}
+    except Exception as e:
+        log(f"查詢失敗：{e}", on_log)
+        return {"group_name": "", "error": str(e)}
+
 
 def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
     """
@@ -166,6 +262,9 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                     page.mouse.wheel(0, random.randint(300, 700))
                     human_sleep(1.0, 2.0)
 
+                # 點擊 feed 中所有「查看更多/顯示更多」展開全文
+                click_see_more(page, on_log)
+
                 feed_posts = page.evaluate("""() => {
                     const feed = document.querySelector('[role="feed"]');
                     if (!feed) return [];
@@ -175,9 +274,29 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                         if (!msgEl) continue;
                         const content = msgEl.innerText.trim();
                         if (content.length < 5) continue;
-                        const linkEl = child.querySelector('a[href*="/posts/"], a[href*="/permalink/"]');
+                        // 多種 URL 模式嘗試
                         let url = '';
-                        if (linkEl) { url = linkEl.href.split('?')[0]; }
+                        const selectors = [
+                            'a[href*="/posts/"]',
+                            'a[href*="/permalink/"]',
+                            'a[href*="story_fbid"]',
+                            'a[href*="pfbid"]',
+                        ];
+                        for (const sel of selectors) {
+                            const el = child.querySelector(sel);
+                            if (el) { url = el.href.split('?')[0]; break; }
+                        }
+                        // fallback: 時間戳記連結（通常指向單篇貼文）
+                        if (!url) {
+                            const timeLinks = child.querySelectorAll('a[role="link"]');
+                            for (const tl of timeLinks) {
+                                const h = tl.href || '';
+                                if (h.includes('/groups/') && (h.includes('/posts/') || h.includes('/permalink/') || h.includes('pfbid'))) {
+                                    url = h.split('?')[0];
+                                    break;
+                                }
+                            }
+                        }
                         let author = '';
                         const h = child.querySelector('h2 a, h3 a');
                         if (h) { author = h.innerText.trim(); }
@@ -211,7 +330,7 @@ def scrape_group(group_url, max_posts=5, scroll_times=5, on_log=None):
                     continue
                 log(f"抓留言 [{i+1}/{len(posts)}] {post['url']}", on_log)
                 page.goto(post["url"], wait_until="domcontentloaded", timeout=30000)
-                post["comments"] = get_comments_from_post_page(page)
+                post["comments"] = get_comments_from_post_page(page, on_log)
                 log(f"  找到 {len(post['comments'])} 則留言", on_log)
                 human_sleep(1.5, 3)
 

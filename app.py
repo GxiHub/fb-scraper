@@ -3,15 +3,65 @@ FB 社團爬蟲 Web UI — Flask
 啟動：python3 app.py
 網址：http://<IP>:5005
 """
-import json, threading
+import json, threading, sqlite3
 from datetime import datetime
 from pathlib import Path
 from flask import Flask, render_template_string, request, jsonify
 
-from scraper_core import scrape_group, extract_group_id
+from scraper_core import scrape_group, extract_group_id, get_group_name
 
 app = Flask(__name__)
 DATA_DIR = Path("/home/pi53/fb_scraper/data")
+HISTORY_DB = DATA_DIR / "scrape_history.db"
+
+
+def _init_history_db():
+    conn = sqlite3.connect(str(HISTORY_DB))
+    conn.execute("""CREATE TABLE IF NOT EXISTS scrape_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_url TEXT,
+        group_name TEXT,
+        keyword TEXT DEFAULT '',
+        post_count INTEGER DEFAULT 0,
+        scraped_at TEXT
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS scraped_posts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER REFERENCES scrape_sessions(id),
+        author TEXT,
+        content TEXT,
+        post_url TEXT,
+        comments_json TEXT DEFAULT '[]'
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS saved_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_url TEXT UNIQUE,
+        group_name TEXT,
+        added_at TEXT
+    )""")
+    conn.commit()
+    conn.close()
+
+_init_history_db()
+
+
+def _save_scrape_history(group_url, group_name, keyword, posts):
+    conn = sqlite3.connect(str(HISTORY_DB))
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO scrape_sessions (group_url, group_name, keyword, post_count, scraped_at) VALUES (?,?,?,?,?)",
+        (group_url, group_name, keyword, len(posts), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    session_id = cur.lastrowid
+    for p in posts:
+        cur.execute(
+            "INSERT INTO scraped_posts (session_id, author, content, post_url, comments_json) VALUES (?,?,?,?,?)",
+            (session_id, p.get("author", ""), p.get("content", ""), p.get("url", ""),
+             json.dumps(p.get("comments", []), ensure_ascii=False)),
+        )
+    conn.commit()
+    conn.close()
+    return session_id
 
 # 全域爬取狀態
 scrape_state = {
@@ -301,6 +351,7 @@ def api_scrape():
     data = request.json or {}
     raw_url = data.get("group_url", "").strip()
     max_posts = min(int(data.get("max_posts", 5)), 20)
+    keyword = data.get("keyword", "").strip()
 
     if not raw_url:
         return jsonify({"started": False, "error": "請輸入社團網址"})
@@ -317,6 +368,12 @@ def api_scrape():
     def run():
         try:
             result = scrape_group(group_url, max_posts=max_posts, on_log=on_log)
+            # 存入歷史記錄
+            if not result.get("error") and result.get("posts"):
+                sid = _save_scrape_history(
+                    group_url, result.get("group_name", ""), keyword, result["posts"]
+                )
+                result["session_id"] = sid
             scrape_state["result"] = result
         except Exception as e:
             scrape_state["result"] = {"error": str(e), "posts": [], "group_name": "", "group_url": group_url}
@@ -336,6 +393,19 @@ def api_status():
         "group_name": scrape_state["result"]["group_name"] if scrape_state["result"] else "",
     })
 
+@app.route("/api/group_info", methods=["POST"])
+def api_group_info():
+    """輕量查詢：只取社團名稱，不抓貼文"""
+    if scrape_state["running"]:
+        return jsonify({"group_name": "", "error": "已有爬取任務進行中"})
+    data = request.json or {}
+    raw_url = data.get("group_url", "").strip()
+    if not raw_url:
+        return jsonify({"group_name": "", "error": "請輸入社團網址"})
+    group_url = extract_group_id(raw_url)
+    result = get_group_name(group_url)
+    return jsonify(result)
+
 @app.route("/api/latest")
 def api_latest():
     latest_file = DATA_DIR / "latest_posts.json"
@@ -343,6 +413,89 @@ def api_latest():
         posts = json.loads(latest_file.read_text(encoding="utf-8"))
         return jsonify({"posts": posts, "group_name": "歷史資料（上次抓取）"})
     return jsonify({"posts": [], "group_name": ""})
+
+@app.route("/api/history")
+def api_history():
+    """列出所有爬取記錄（最新在前）"""
+    conn = sqlite3.connect(str(HISTORY_DB))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id, group_url, group_name, keyword, post_count, scraped_at "
+        "FROM scrape_sessions ORDER BY id DESC LIMIT 50"
+    ).fetchall()
+    conn.close()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/history/<int:session_id>")
+def api_history_detail(session_id):
+    """取得單次爬取的所有貼文"""
+    conn = sqlite3.connect(str(HISTORY_DB))
+    conn.row_factory = sqlite3.Row
+    session = conn.execute(
+        "SELECT * FROM scrape_sessions WHERE id=?", (session_id,)
+    ).fetchone()
+    if not session:
+        conn.close()
+        return jsonify({"error": "記錄不存在"}), 404
+    rows = conn.execute(
+        "SELECT author, content, post_url, comments_json FROM scraped_posts WHERE session_id=?",
+        (session_id,),
+    ).fetchall()
+    conn.close()
+    posts = []
+    for r in rows:
+        posts.append({
+            "author": r["author"],
+            "content": r["content"],
+            "url": r["post_url"],
+            "comments": json.loads(r["comments_json"]) if r["comments_json"] else [],
+        })
+    return jsonify({
+        "group_name": session["group_name"],
+        "group_url": session["group_url"],
+        "keyword": session["keyword"],
+        "scraped_at": session["scraped_at"],
+        "posts": posts,
+    })
+
+
+@app.route("/api/groups", methods=["GET"])
+def api_groups_list():
+    conn = sqlite3.connect(str(HISTORY_DB))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT id, group_url, group_name, added_at FROM saved_groups ORDER BY id").fetchall()
+    conn.close()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/groups", methods=["POST"])
+def api_groups_add():
+    data = request.json or {}
+    group_url = data.get("group_url", "").strip()
+    group_name = data.get("group_name", "").strip()
+    if not group_url or not group_name:
+        return jsonify({"error": "需要 group_url 和 group_name"}), 400
+    conn = sqlite3.connect(str(HISTORY_DB))
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO saved_groups (group_url, group_name, added_at) VALUES (?,?,?)",
+            (group_url, group_name, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/groups/<int:gid>", methods=["DELETE"])
+def api_groups_delete(gid):
+    conn = sqlite3.connect(str(HISTORY_DB))
+    conn.execute("DELETE FROM saved_groups WHERE id=?", (gid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
 
 if __name__ == "__main__":
     print("=" * 50)
