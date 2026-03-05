@@ -1,0 +1,352 @@
+"""
+FB 社團爬蟲 Web UI — Flask
+啟動：python3 app.py
+網址：http://<IP>:5005
+"""
+import json, threading
+from datetime import datetime
+from pathlib import Path
+from flask import Flask, render_template_string, request, jsonify
+
+from scraper_core import scrape_group, extract_group_id
+
+app = Flask(__name__)
+DATA_DIR = Path("/home/pi53/fb_scraper/data")
+
+# 全域爬取狀態
+scrape_state = {
+    "running": False,
+    "logs": [],
+    "result": None,
+}
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FB 社團爬蟲</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         background: #1a1a2e; color: #e0e0e0; min-height: 100vh; }
+  .container { max-width: 960px; margin: 0 auto; padding: 20px; }
+  h1 { text-align: center; color: #00d4ff; margin-bottom: 8px; font-size: 1.8em; }
+  .subtitle { text-align: center; color: #888; margin-bottom: 24px; font-size: 0.9em; }
+
+  /* 搜尋區 */
+  .search-box { background: #16213e; border-radius: 12px; padding: 20px; margin-bottom: 20px;
+                 border: 1px solid #0f3460; }
+  .search-box label { display: block; font-weight: 600; margin-bottom: 8px; color: #00d4ff; }
+  .search-row { display: flex; gap: 10px; }
+  .search-row input { flex: 1; padding: 12px 16px; border-radius: 8px; border: 1px solid #0f3460;
+                       background: #0a0a23; color: #fff; font-size: 15px; outline: none; }
+  .search-row input:focus { border-color: #00d4ff; }
+  .search-row input::placeholder { color: #555; }
+  .btn { padding: 12px 24px; border-radius: 8px; border: none; cursor: pointer;
+         font-size: 15px; font-weight: 600; transition: all 0.2s; }
+  .btn-primary { background: #00d4ff; color: #000; }
+  .btn-primary:hover { background: #00b8d9; }
+  .btn-primary:disabled { background: #333; color: #666; cursor: not-allowed; }
+  .btn-secondary { background: #0f3460; color: #00d4ff; }
+  .btn-secondary:hover { background: #1a4a7a; }
+  .options { display: flex; gap: 16px; margin-top: 12px; align-items: center; }
+  .options label { font-size: 0.85em; color: #aaa; margin-bottom: 0; }
+  .options input[type=number] { width: 60px; padding: 6px 8px; border-radius: 6px;
+    border: 1px solid #0f3460; background: #0a0a23; color: #fff; font-size: 14px; }
+
+  /* 狀態列 */
+  .status-bar { background: #16213e; border-radius: 12px; padding: 16px 20px;
+                margin-bottom: 20px; border: 1px solid #0f3460; display: none; }
+  .status-bar.active { display: block; }
+  .status-bar .header { display: flex; justify-content: space-between; align-items: center; }
+  .status-bar .group-name { font-size: 1.2em; font-weight: 600; color: #00d4ff; }
+  .status-bar .badge { padding: 4px 12px; border-radius: 20px; font-size: 0.8em; font-weight: 600; }
+  .badge-running { background: #ffa50033; color: #ffa500; }
+  .badge-done { background: #00ff8833; color: #00ff88; }
+  .badge-error { background: #ff444433; color: #ff4444; }
+  .log-box { margin-top: 12px; max-height: 150px; overflow-y: auto; background: #0a0a23;
+             border-radius: 8px; padding: 10px; font-family: monospace; font-size: 0.8em;
+             color: #888; line-height: 1.5; }
+
+  /* 貼文卡片 */
+  .posts-section h2 { color: #00d4ff; margin-bottom: 16px; font-size: 1.3em; }
+  .post-card { background: #16213e; border-radius: 12px; padding: 20px; margin-bottom: 16px;
+               border: 1px solid #0f3460; transition: border-color 0.2s; }
+  .post-card:hover { border-color: #00d4ff33; }
+  .post-header { display: flex; justify-content: space-between; align-items: flex-start;
+                 margin-bottom: 12px; }
+  .post-author { font-weight: 700; color: #00d4ff; font-size: 1.05em; }
+  .post-index { color: #555; font-size: 0.85em; }
+  .post-content { line-height: 1.7; margin-bottom: 12px; white-space: pre-wrap;
+                  word-break: break-word; color: #ddd; }
+  .post-link { display: inline-block; color: #4a90d9; font-size: 0.85em; text-decoration: none;
+               margin-bottom: 12px; }
+  .post-link:hover { text-decoration: underline; }
+
+  /* 留言 */
+  .comments-section { border-top: 1px solid #0f3460; padding-top: 12px; margin-top: 4px; }
+  .comments-toggle { cursor: pointer; color: #aaa; font-size: 0.9em; user-select: none; }
+  .comments-toggle:hover { color: #00d4ff; }
+  .comments-list { margin-top: 10px; display: none; }
+  .comments-list.open { display: block; }
+  .comment { background: #0f1a35; border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; }
+  .comment-author { font-weight: 600; color: #66b3ff; font-size: 0.9em; margin-bottom: 4px; }
+  .comment-body { font-size: 0.88em; line-height: 1.5; color: #ccc; white-space: pre-wrap;
+                  word-break: break-word; }
+
+  .empty-state { text-align: center; padding: 60px 20px; color: #555; }
+  .empty-state .icon { font-size: 3em; margin-bottom: 12px; }
+
+  .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid #333;
+             border-top-color: #00d4ff; border-radius: 50%; animation: spin 0.8s linear infinite;
+             margin-right: 8px; vertical-align: middle; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>FB 社團爬蟲</h1>
+  <p class="subtitle">輸入社團網址或 ID，自動抓取最新貼文與留言</p>
+
+  <!-- 搜尋區 -->
+  <div class="search-box">
+    <label>社團網址 / Group ID / 社團路徑名稱</label>
+    <div class="search-row">
+      <input type="text" id="groupInput" placeholder="例：https://www.facebook.com/groups/3238547836318385 或 3238547836318385"
+             value="{{ default_url }}">
+      <button class="btn btn-primary" id="scrapeBtn" onclick="startScrape()">開始抓取</button>
+      <button class="btn btn-secondary" onclick="loadExisting()">載入舊資料</button>
+    </div>
+    <div class="options">
+      <label>抓取篇數：<input type="number" id="maxPosts" value="5" min="1" max="20"></label>
+    </div>
+  </div>
+
+  <!-- 狀態列 -->
+  <div class="status-bar" id="statusBar">
+    <div class="header">
+      <span class="group-name" id="groupNameDisplay">—</span>
+      <span class="badge" id="statusBadge">—</span>
+    </div>
+    <div class="log-box" id="logBox"></div>
+  </div>
+
+  <!-- 貼文區 -->
+  <div class="posts-section" id="postsSection">
+    <div class="empty-state" id="emptyState">
+      <div class="icon">📋</div>
+      <p>尚無資料，輸入社團網址後按「開始抓取」</p>
+    </div>
+    <div id="postsContainer"></div>
+  </div>
+</div>
+
+<script>
+let pollTimer = null;
+
+function startScrape() {
+  const url = document.getElementById('groupInput').value.trim();
+  if (!url) { alert('請輸入社團網址或 ID'); return; }
+  const maxPosts = parseInt(document.getElementById('maxPosts').value) || 5;
+
+  document.getElementById('scrapeBtn').disabled = true;
+  document.getElementById('scrapeBtn').textContent = '抓取中...';
+  showStatus('', 'running');
+  document.getElementById('logBox').textContent = '啟動爬蟲中...\n';
+  document.getElementById('postsContainer').innerHTML = '';
+  document.getElementById('emptyState').style.display = 'none';
+
+  fetch('/api/scrape', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({group_url: url, max_posts: maxPosts})
+  }).then(r => r.json()).then(data => {
+    if (data.started) {
+      pollTimer = setInterval(pollStatus, 2000);
+    } else {
+      alert(data.error || '啟動失敗');
+      resetBtn();
+    }
+  }).catch(e => { alert('請求失敗: ' + e); resetBtn(); });
+}
+
+function pollStatus() {
+  fetch('/api/status').then(r => r.json()).then(data => {
+    // 更新 log
+    document.getElementById('logBox').textContent = data.logs.join('\n');
+    const logBox = document.getElementById('logBox');
+    logBox.scrollTop = logBox.scrollHeight;
+
+    if (data.group_name) {
+      document.getElementById('groupNameDisplay').textContent = data.group_name;
+    }
+
+    if (!data.running) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      resetBtn();
+      if (data.result && data.result.error) {
+        showStatus(data.group_name || '', 'error');
+        alert('爬取失敗：' + data.result.error);
+      } else if (data.result) {
+        showStatus(data.result.group_name || '', 'done');
+        renderPosts(data.result.posts || []);
+      }
+    }
+  });
+}
+
+function loadExisting() {
+  fetch('/api/latest').then(r => r.json()).then(data => {
+    if (data.posts && data.posts.length > 0) {
+      showStatus(data.group_name || '歷史資料', 'done');
+      document.getElementById('groupNameDisplay').textContent = data.group_name || '歷史資料';
+      renderPosts(data.posts);
+    } else {
+      alert('沒有舊資料');
+    }
+  });
+}
+
+function showStatus(name, type) {
+  const bar = document.getElementById('statusBar');
+  const badge = document.getElementById('statusBadge');
+  bar.classList.add('active');
+  document.getElementById('groupNameDisplay').textContent = name || '載入中...';
+  badge.className = 'badge';
+  if (type === 'running') {
+    badge.classList.add('badge-running');
+    badge.innerHTML = '<span class="spinner"></span> 抓取中';
+  } else if (type === 'done') {
+    badge.classList.add('badge-done');
+    badge.textContent = '完成';
+  } else if (type === 'error') {
+    badge.classList.add('badge-error');
+    badge.textContent = '失敗';
+  }
+}
+
+function resetBtn() {
+  document.getElementById('scrapeBtn').disabled = false;
+  document.getElementById('scrapeBtn').textContent = '開始抓取';
+}
+
+function renderPosts(posts) {
+  const container = document.getElementById('postsContainer');
+  document.getElementById('emptyState').style.display = 'none';
+  if (!posts.length) {
+    container.innerHTML = '<div class="empty-state"><p>沒有抓到貼文</p></div>';
+    return;
+  }
+  let html = '<h2>抓取結果（' + posts.length + ' 篇）</h2>';
+  posts.forEach((post, i) => {
+    const commentsCount = (post.comments || []).length;
+    html += `
+      <div class="post-card">
+        <div class="post-header">
+          <span class="post-author">${esc(post.author || '未知')}</span>
+          <span class="post-index">#${i+1}</span>
+        </div>
+        <div class="post-content">${esc(post.content || '')}</div>
+        ${post.url ? `<a class="post-link" href="${esc(post.url)}" target="_blank">🔗 查看原文</a>` : ''}
+        ${commentsCount > 0 ? renderComments(post.comments, i) : '<div style="color:#555;font-size:0.85em;">（無留言）</div>'}
+      </div>`;
+  });
+  container.innerHTML = html;
+}
+
+function renderComments(comments, postIdx) {
+  let html = `<div class="comments-section">
+    <div class="comments-toggle" onclick="toggleComments(${postIdx})">
+      💬 ${comments.length} 則留言（點擊展開）
+    </div>
+    <div class="comments-list" id="comments-${postIdx}">`;
+  comments.forEach(c => {
+    html += `<div class="comment">
+      <div class="comment-author">${esc(c.commenter || '匿名')}</div>
+      <div class="comment-body">${esc(c.body || '')}</div>
+    </div>`;
+  });
+  html += '</div></div>';
+  return html;
+}
+
+function toggleComments(idx) {
+  const el = document.getElementById('comments-' + idx);
+  el.classList.toggle('open');
+}
+
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>
+"""
+
+@app.route("/")
+def index():
+    default_url = "https://www.facebook.com/groups/3238547836318385"
+    return render_template_string(HTML_TEMPLATE, default_url=default_url)
+
+@app.route("/api/scrape", methods=["POST"])
+def api_scrape():
+    if scrape_state["running"]:
+        return jsonify({"started": False, "error": "已有爬取任務進行中"})
+
+    data = request.json or {}
+    raw_url = data.get("group_url", "").strip()
+    max_posts = min(int(data.get("max_posts", 5)), 20)
+
+    if not raw_url:
+        return jsonify({"started": False, "error": "請輸入社團網址"})
+
+    group_url = extract_group_id(raw_url)
+
+    scrape_state["running"] = True
+    scrape_state["logs"] = []
+    scrape_state["result"] = None
+
+    def on_log(msg):
+        scrape_state["logs"].append(msg)
+
+    def run():
+        try:
+            result = scrape_group(group_url, max_posts=max_posts, on_log=on_log)
+            scrape_state["result"] = result
+        except Exception as e:
+            scrape_state["result"] = {"error": str(e), "posts": [], "group_name": "", "group_url": group_url}
+        finally:
+            scrape_state["running"] = False
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return jsonify({"started": True})
+
+@app.route("/api/status")
+def api_status():
+    return jsonify({
+        "running": scrape_state["running"],
+        "logs": scrape_state["logs"][-50:],
+        "result": scrape_state["result"],
+        "group_name": scrape_state["result"]["group_name"] if scrape_state["result"] else "",
+    })
+
+@app.route("/api/latest")
+def api_latest():
+    latest_file = DATA_DIR / "latest_posts.json"
+    if latest_file.exists():
+        posts = json.loads(latest_file.read_text(encoding="utf-8"))
+        return jsonify({"posts": posts, "group_name": "歷史資料（上次抓取）"})
+    return jsonify({"posts": [], "group_name": ""})
+
+if __name__ == "__main__":
+    print("=" * 50)
+    print("  FB 社團爬蟲 UI")
+    print("  http://0.0.0.0:5005")
+    print("=" * 50)
+    app.run(host="0.0.0.0", port=5005, debug=False)
