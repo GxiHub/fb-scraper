@@ -66,24 +66,67 @@ def _save_scrape_history(group_url, group_name, keyword, posts):
 
 
 def parse_bento_info(content):
-    """從便當徵求貼文中提取地點、數量、時間、人數"""
+    """從便當徵求貼文中提取地點、數量、時間/日期、人數/預算"""
     info = {}
-    # 地點
-    m = re.search(r'地[點址][:：]\s*(.+?)(?:\n|$)', content)
-    if m:
-        info['location'] = m.group(1).strip()[:40]
-    # 數量
-    m = re.search(r'數量[:：]\s*(.+?)(?:\n|$)', content)
-    if m:
-        info['quantity'] = m.group(1).strip()[:30]
-    # 時間 / 日期
-    m = re.search(r'(?:日期|時間|送達時間)[:：]\s*(.+?)(?:\n|$)', content)
-    if m:
-        info['time'] = m.group(1).strip()[:50]
+
+    # 先按行切割，逐行匹配 key:value 格式
+    lines = content.replace('：', ':').split('\n')
+    kv = {}  # key -> value
+    for line in lines:
+        line = line.strip().lstrip('·•‧►▶◆■□●○◎★☆→▸▹※#＊')
+        m = re.match(r'(地[點址](?:位於)?|送餐?地[點址]?|數量|人數|預算|日期(?:時間)?|時間|送達時間|送餐時間|需求時間|外送日期)\s*[:]\s*(.+)', line)
+        if m:
+            key = m.group(1).strip()
+            val = m.group(2).strip()
+            # 截斷：遇到下一個欄位標記就停
+            val = re.split(r'(?:地[點址]|數量|人數|預算|日期|時間|送達|備註)\s*[:：]', val)[0].strip()
+            if val:
+                kv[key] = val
+
+    # 地點：合併各種 key
+    for k in kv:
+        if '地' in k and ('點' in k or '址' in k or '位' in k):
+            loc = kv[k]
+            # 清理尾巴的備註（*開頭的附加條件）
+            loc = re.split(r'[*＊]', loc)[0].strip()
+            if len(loc) >= 3:
+                info['location'] = loc[:60]
+            break
+
+    # 數量（如果值含「人」則歸為人數）
+    for k in kv:
+        if '數量' in k:
+            qty = kv[k]
+            qty = re.split(r'\s*(?:預算|地[點址]|備註)', qty)[0].strip()
+            if qty:
+                if re.search(r'\d+\s*人', qty) and '個' not in qty:
+                    info['people'] = qty[:30]
+                else:
+                    info['quantity'] = qty[:30]
+            break
+
+    # 日期 / 時間
+    for k in kv:
+        if '日期' in k or '時間' in k:
+            t = kv[k]
+            # 過濾掉太長或明顯不是時間的值
+            if len(t) > 60 or ('素食' in t and '日期未定' in t):
+                continue
+            info['time'] = t[:50]
+            break
+
     # 人數
-    m = re.search(r'人數[:：]\s*(.+?)(?:\n|$)', content)
-    if m:
-        info['people'] = m.group(1).strip()[:30]
+    for k in kv:
+        if '人數' in k:
+            info['people'] = kv[k][:30]
+            break
+
+    # 預算
+    for k in kv:
+        if '預算' in k:
+            info['budget'] = kv[k][:30]
+            break
+
     return info
 
 
@@ -186,7 +229,9 @@ HTML_TEMPLATE = """
                        display: flex; justify-content: space-between; align-items: center; }
   .stats-meta { color: #888; font-size: 0.9em; }
   .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 640px) { .stats-grid { grid-template-columns: 1fr; } }
+  .stats-grid > .stat-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  @media (max-width: 640px) { .stats-grid { grid-template-columns: 1fr; }
+    .stats-grid > .stat-card:last-child:nth-child(odd) { grid-column: auto; } }
   .stat-card { background: #16213e; border-radius: 12px; padding: 20px;
                border: 1px solid #0f3460; }
   .stat-card h3 { color: #00d4ff; margin-bottom: 14px; font-size: 1.05em; }
@@ -378,6 +423,7 @@ function renderStats(data) {
     { key: 'locations', title: '熱門地點', icon: '📍' },
     { key: 'quantities', title: '需求數量', icon: '📦' },
     { key: 'times',     title: '日期 / 時間', icon: '⏰' },
+    { key: 'budgets',   title: '預算範圍', icon: '💰' },
     { key: 'people',    title: '人數需求', icon: '👥' },
   ];
 
@@ -675,6 +721,7 @@ def api_stats():
     quantities = Counter()
     times = Counter()
     people = Counter()
+    budgets = Counter()
 
     for row in rows:
         info = parse_bento_info(row['content'])
@@ -686,6 +733,8 @@ def api_stats():
             times[info['time']] += 1
         if info.get('people'):
             people[info['people']] += 1
+        if info.get('budget'):
+            budgets[info['budget']] += 1
 
     group_name = rows[0]['group_name'] if rows else ''
 
@@ -696,6 +745,7 @@ def api_stats():
         'quantities': quantities.most_common(20),
         'times': times.most_common(20),
         'people': people.most_common(20),
+        'budgets': budgets.most_common(20),
     })
 
 
