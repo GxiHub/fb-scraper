@@ -3,7 +3,8 @@ FB 社團爬蟲 Web UI — Flask
 啟動：python3 app.py
 網址：http://<IP>:5005
 """
-import json, threading, sqlite3
+import json, threading, sqlite3, re
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from flask import Flask, render_template_string, request, jsonify
@@ -63,6 +64,29 @@ def _save_scrape_history(group_url, group_name, keyword, posts):
     conn.close()
     return session_id
 
+
+def parse_bento_info(content):
+    """從便當徵求貼文中提取地點、數量、時間、人數"""
+    info = {}
+    # 地點
+    m = re.search(r'地[點址][:：]\s*(.+?)(?:\n|$)', content)
+    if m:
+        info['location'] = m.group(1).strip()[:40]
+    # 數量
+    m = re.search(r'數量[:：]\s*(.+?)(?:\n|$)', content)
+    if m:
+        info['quantity'] = m.group(1).strip()[:30]
+    # 時間 / 日期
+    m = re.search(r'(?:日期|時間|送達時間)[:：]\s*(.+?)(?:\n|$)', content)
+    if m:
+        info['time'] = m.group(1).strip()[:50]
+    # 人數
+    m = re.search(r'人數[:：]\s*(.+?)(?:\n|$)', content)
+    if m:
+        info['people'] = m.group(1).strip()[:30]
+    return info
+
+
 # 全域爬取狀態
 scrape_state = {
     "running": False,
@@ -106,6 +130,14 @@ HTML_TEMPLATE = """
   .options input[type=number] { width: 60px; padding: 6px 8px; border-radius: 6px;
     border: 1px solid #0f3460; background: #0a0a23; color: #fff; font-size: 14px; }
 
+  /* 檢視切換 */
+  .view-tabs { display: none; gap: 8px; margin-bottom: 20px; }
+  .view-tabs.visible { display: flex; }
+  .view-tab { padding: 10px 22px; border-radius: 8px; border: 1px solid #0f3460;
+              cursor: pointer; font-size: 14px; font-weight: 600; transition: all 0.2s;
+              background: #16213e; color: #aaa; }
+  .view-tab.active { background: #00d4ff; color: #000; border-color: #00d4ff; }
+
   /* 狀態列 */
   .status-bar { background: #16213e; border-radius: 12px; padding: 16px 20px;
                 margin-bottom: 20px; border: 1px solid #0f3460; display: none; }
@@ -146,6 +178,34 @@ HTML_TEMPLATE = """
   .comment-body { font-size: 0.88em; line-height: 1.5; color: #ccc; white-space: pre-wrap;
                   word-break: break-word; }
 
+  /* 統計區 */
+  .stats-section { display: none; }
+  .stats-section.active { display: block; }
+  .stats-header-card { background: #16213e; border-radius: 12px; padding: 16px 20px;
+                       border: 1px solid #0f3460; margin-bottom: 16px;
+                       display: flex; justify-content: space-between; align-items: center; }
+  .stats-meta { color: #888; font-size: 0.9em; }
+  .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 640px) { .stats-grid { grid-template-columns: 1fr; } }
+  .stat-card { background: #16213e; border-radius: 12px; padding: 20px;
+               border: 1px solid #0f3460; }
+  .stat-card h3 { color: #00d4ff; margin-bottom: 14px; font-size: 1.05em; }
+  .stat-table { width: 100%; border-collapse: collapse; }
+  .stat-table th { text-align: left; padding: 6px 10px; color: #666;
+                   font-size: 0.78em; letter-spacing: 0.05em;
+                   border-bottom: 1px solid #0f3460; }
+  .stat-table td { padding: 7px 10px; font-size: 0.88em;
+                   border-bottom: 1px solid #0f346022; vertical-align: middle; }
+  .stat-table tr:last-child td { border-bottom: none; }
+  .stat-table tr:hover td { background: #0f1a35; }
+  .stat-rank { color: #555; font-size: 0.82em; width: 20px; text-align: center; }
+  .stat-label { word-break: break-all; }
+  .stat-bar-row { display: flex; align-items: center; gap: 8px; }
+  .stat-bar { flex: 1; height: 4px; background: #0f3460; border-radius: 2px; min-width: 40px; }
+  .stat-bar-fill { height: 100%; background: #00d4ff; border-radius: 2px; transition: width 0.4s; }
+  .stat-count { color: #00d4ff; font-weight: 700; text-align: right; white-space: nowrap; }
+  .stat-empty { text-align: center; padding: 20px; color: #555; font-size: 0.88em; }
+
   .empty-state { text-align: center; padding: 60px 20px; color: #555; }
   .empty-state .icon { font-size: 3em; margin-bottom: 12px; }
 
@@ -174,6 +234,12 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
+  <!-- 檢視切換 -->
+  <div class="view-tabs" id="viewTabs">
+    <button class="view-tab active" onclick="switchView('posts')">貼文列表</button>
+    <button class="view-tab" onclick="switchView('stats')">統計分析</button>
+  </div>
+
   <!-- 狀態列 -->
   <div class="status-bar" id="statusBar">
     <div class="header">
@@ -191,6 +257,20 @@ HTML_TEMPLATE = """
     </div>
     <div id="postsContainer"></div>
   </div>
+
+  <!-- 統計分析區 -->
+  <div class="stats-section" id="statsSection">
+    <div class="stats-header-card">
+      <span class="stats-meta" id="statsMeta">載入中...</span>
+      <button class="btn btn-secondary" style="padding:8px 16px;font-size:13px;" onclick="loadStats()">重新整理</button>
+    </div>
+    <div class="stats-grid" id="statsGrid">
+      <div class="stat-card"><div class="stat-empty">載入中...</div></div>
+      <div class="stat-card"><div class="stat-empty">載入中...</div></div>
+      <div class="stat-card"><div class="stat-empty">載入中...</div></div>
+      <div class="stat-card"><div class="stat-empty">載入中...</div></div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -204,9 +284,10 @@ function startScrape() {
   document.getElementById('scrapeBtn').disabled = true;
   document.getElementById('scrapeBtn').textContent = '抓取中...';
   showStatus('', 'running');
-  document.getElementById('logBox').textContent = '啟動爬蟲中...\n';
+  document.getElementById('logBox').textContent = '啟動爬蟲中...\\n';
   document.getElementById('postsContainer').innerHTML = '';
   document.getElementById('emptyState').style.display = 'none';
+  switchView('posts');
 
   fetch('/api/scrape', {
     method: 'POST',
@@ -224,8 +305,7 @@ function startScrape() {
 
 function pollStatus() {
   fetch('/api/status').then(r => r.json()).then(data => {
-    // 更新 log
-    document.getElementById('logBox').textContent = data.logs.join('\n');
+    document.getElementById('logBox').textContent = data.logs.join('\\n');
     const logBox = document.getElementById('logBox');
     logBox.scrollTop = logBox.scrollHeight;
 
@@ -243,6 +323,7 @@ function pollStatus() {
       } else if (data.result) {
         showStatus(data.result.group_name || '', 'done');
         renderPosts(data.result.posts || []);
+        showViewTabs();
       }
     }
   });
@@ -254,10 +335,82 @@ function loadExisting() {
       showStatus(data.group_name || '歷史資料', 'done');
       document.getElementById('groupNameDisplay').textContent = data.group_name || '歷史資料';
       renderPosts(data.posts);
+      showViewTabs();
     } else {
       alert('沒有舊資料');
     }
   });
+}
+
+function showViewTabs() {
+  document.getElementById('viewTabs').classList.add('visible');
+}
+
+function switchView(view) {
+  const tabs = document.querySelectorAll('.view-tab');
+  tabs[0].classList.toggle('active', view === 'posts');
+  tabs[1].classList.toggle('active', view === 'stats');
+  document.getElementById('postsSection').style.display = view === 'posts' ? '' : 'none';
+  const statsEl = document.getElementById('statsSection');
+  if (view === 'stats') {
+    statsEl.classList.add('active');
+    loadStats();
+  } else {
+    statsEl.classList.remove('active');
+  }
+}
+
+function loadStats() {
+  document.getElementById('statsMeta').textContent = '統計中...';
+  const groupUrl = document.getElementById('groupInput').value.trim();
+  const qs = groupUrl ? '?group_url=' + encodeURIComponent(groupUrl) : '';
+  fetch('/api/stats' + qs).then(r => r.json()).then(renderStats).catch(e => {
+    document.getElementById('statsMeta').textContent = '載入失敗：' + e;
+  });
+}
+
+function renderStats(data) {
+  const sourceLabel = data.group_name ? '「' + data.group_name + '」' : '全部社團';
+  document.getElementById('statsMeta').textContent =
+    sourceLabel + ' 共 ' + data.total_posts + ' 篇貼文（含留言分析）';
+
+  const categories = [
+    { key: 'locations', title: '熱門地點', icon: '📍' },
+    { key: 'quantities', title: '需求數量', icon: '📦' },
+    { key: 'times',     title: '日期 / 時間', icon: '⏰' },
+    { key: 'people',    title: '人數需求', icon: '👥' },
+  ];
+
+  let html = '';
+  categories.forEach(cat => {
+    const items = data[cat.key] || [];
+    const maxCount = items.length > 0 ? items[0][1] : 1;
+    html += '<div class="stat-card"><h3>' + cat.icon + ' ' + cat.title + '</h3>';
+    if (!items.length) {
+      html += '<div class="stat-empty">貼文中未偵測到此欄位</div>';
+    } else {
+      html += '<table class="stat-table"><thead><tr>' +
+        '<th>#</th><th>內容</th><th style="text-align:right;">次數</th>' +
+        '</tr></thead><tbody>';
+      items.slice(0, 10).forEach(function(item, i) {
+        const label = item[0], count = item[1];
+        const pct = Math.round((count / maxCount) * 100);
+        html += '<tr>' +
+          '<td class="stat-rank">' + (i + 1) + '</td>' +
+          '<td class="stat-label">' +
+            '<div>' + esc(label) + '</div>' +
+            '<div class="stat-bar-row">' +
+              '<div class="stat-bar"><div class="stat-bar-fill" style="width:' + pct + '%"></div></div>' +
+            '</div>' +
+          '</td>' +
+          '<td class="stat-count">' + count + '</td>' +
+        '</tr>';
+      });
+      html += '</tbody></table>';
+    }
+    html += '</div>';
+  });
+  document.getElementById('statsGrid').innerHTML = html;
 }
 
 function showStatus(name, type) {
@@ -368,7 +521,6 @@ def api_scrape():
     def run():
         try:
             result = scrape_group(group_url, max_posts=max_posts, on_log=on_log)
-            # 存入歷史記錄
             if not result.get("error") and result.get("posts"):
                 sid = _save_scrape_history(
                     group_url, result.get("group_name", ""), keyword, result["posts"]
@@ -395,7 +547,6 @@ def api_status():
 
 @app.route("/api/group_info", methods=["POST"])
 def api_group_info():
-    """輕量查詢：只取社團名稱，不抓貼文"""
     if scrape_state["running"]:
         return jsonify({"group_name": "", "error": "已有爬取任務進行中"})
     data = request.json or {}
@@ -416,7 +567,6 @@ def api_latest():
 
 @app.route("/api/history")
 def api_history():
-    """列出所有爬取記錄（最新在前）"""
     conn = sqlite3.connect(str(HISTORY_DB))
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
@@ -426,10 +576,8 @@ def api_history():
     conn.close()
     return jsonify([dict(r) for r in rows])
 
-
 @app.route("/api/history/<int:session_id>")
 def api_history_detail(session_id):
-    """取得單次爬取的所有貼文"""
     conn = sqlite3.connect(str(HISTORY_DB))
     conn.row_factory = sqlite3.Row
     session = conn.execute(
@@ -459,7 +607,6 @@ def api_history_detail(session_id):
         "posts": posts,
     })
 
-
 @app.route("/api/groups", methods=["GET"])
 def api_groups_list():
     conn = sqlite3.connect(str(HISTORY_DB))
@@ -467,7 +614,6 @@ def api_groups_list():
     rows = conn.execute("SELECT id, group_url, group_name, added_at FROM saved_groups ORDER BY id").fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
-
 
 @app.route("/api/groups", methods=["POST"])
 def api_groups_add():
@@ -487,7 +633,6 @@ def api_groups_add():
         conn.close()
     return jsonify({"ok": True})
 
-
 @app.route("/api/groups/<int:gid>", methods=["DELETE"])
 def api_groups_delete(gid):
     conn = sqlite3.connect(str(HISTORY_DB))
@@ -495,6 +640,63 @@ def api_groups_delete(gid):
     conn.commit()
     conn.close()
     return jsonify({"ok": True})
+
+@app.route("/api/stats")
+def api_stats():
+    """統計便當貼文中的地點、數量、時間、人數"""
+    conn = sqlite3.connect(str(HISTORY_DB))
+    conn.row_factory = sqlite3.Row
+
+    group_url = request.args.get('group_url', '').strip()
+    session_id = request.args.get('session_id', '').strip()
+
+    if session_id:
+        rows = conn.execute(
+            "SELECT sp.content, ss.group_name FROM scraped_posts sp "
+            "JOIN scrape_sessions ss ON sp.session_id=ss.id "
+            "WHERE sp.session_id=?",
+            (session_id,)
+        ).fetchall()
+    elif group_url:
+        rows = conn.execute(
+            "SELECT sp.content, ss.group_name FROM scraped_posts sp "
+            "JOIN scrape_sessions ss ON sp.session_id=ss.id "
+            "WHERE ss.group_url=?",
+            (group_url,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT sp.content, ss.group_name FROM scraped_posts sp "
+            "JOIN scrape_sessions ss ON sp.session_id=ss.id"
+        ).fetchall()
+    conn.close()
+
+    locations = Counter()
+    quantities = Counter()
+    times = Counter()
+    people = Counter()
+
+    for row in rows:
+        info = parse_bento_info(row['content'])
+        if info.get('location'):
+            locations[info['location']] += 1
+        if info.get('quantity'):
+            quantities[info['quantity']] += 1
+        if info.get('time'):
+            times[info['time']] += 1
+        if info.get('people'):
+            people[info['people']] += 1
+
+    group_name = rows[0]['group_name'] if rows else ''
+
+    return jsonify({
+        'total_posts': len(rows),
+        'group_name': group_name,
+        'locations': locations.most_common(20),
+        'quantities': quantities.most_common(20),
+        'times': times.most_common(20),
+        'people': people.most_common(20),
+    })
 
 
 if __name__ == "__main__":
